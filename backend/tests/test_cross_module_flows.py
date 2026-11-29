@@ -145,12 +145,133 @@ class TestFlow3GasToInspect:
     def test_gas_trigger_generates_inspect_plan(self):
         """瓦斯预警自动生成巡检计划。"""
         _reload_store()
-        result = br.gas_trigger_inspect_plan(2)  # 1.15% alert
+        result = br.gas_trigger_inspect_plan(6)  # 1.08% alert，同点另一条记录独立派单
         assert result["ok"] is True
         assert "已自动生成巡检计划" in result["message"]
         plan = result["plan"]
-        assert plan["abnormal"] is False  # 1.15% is alert level, not emergency
+        assert plan["abnormal"] is False  # 1.08% is alert level, not emergency
         assert "瓦斯预警巡检" in plan["巡检区域"]
+        assert "同号工单已收敛" in plan["受理回执"]["说明"]
+        # 回写到瓦斯监测交班待办
+        gas = store.find("gas_monitor", 6)
+        assert gas["交班待办"]["巡检计划id"] == plan["id"]
+
+
+class TestFlow3DuplicateDispatch:
+    """重复派单收敛：同号只留一张待执行巡检工单。"""
+
+    def test_retry_after_lost_receipt_keeps_one_plan(self):
+        """首次派单 + 丢回执后的重办只留一张待执行巡检。"""
+        _reload_store()
+        first = br.gas_trigger_inspect_plan(3)
+        second = br.gas_trigger_inspect_plan(3)
+        assert first["ok"] is True and second["ok"] is True
+        assert first["plan"]["id"] == second["plan"]["id"]
+        plans = [p for p in br.gas_plans_for(3)]
+        assert len(plans) == 1
+        assert plans[0]["status"] == "已确认"
+        assert second["receipt"]["巡检计划id"] == plans[0]["id"]
+
+    def test_same_location_other_record_dispatches_independently(self):
+        """同点另一条超阈值记录可独立派单。"""
+        _reload_store()
+        # gas 2 与 gas 6 都是西山-3#掘进工作面
+        p2 = br.gas_trigger_inspect_plan(2)["plan"]
+        p6 = br.gas_trigger_inspect_plan(6)["plan"]
+        assert p2["id"] != p6["id"]
+        assert p2["登记编号"] == "INSP-G2"
+        assert p6["登记编号"] == "INSP-G6"
+
+    def test_unconfirmed_and_low_records_never_dispatch(self):
+        """0.35% 及未确认记录仍不能生成计划。"""
+        _reload_store()
+        assert br.gas_trigger_inspect_plan(1)["ok"] is False      # 0.35%
+        assert br.gas_trigger_inspect_plan(4)["ok"] is False      # 草稿
+        assert br.gas_plans_for(1) == []
+        assert br.gas_plans_for(4) == []
+
+    def test_legacy_duplicate_collapses_to_one_plan_and_gives_receipt(self):
+        """旧重复单收敛：一张保留现场凭据，另一张退回缺项处理，并给出实际受理回执。"""
+        _reload_store()
+        result = br.gas_trigger_inspect_plan(2)
+        assert result["ok"] is True
+        assert "receipt" in result and result["receipt"]["受理编号"] == "INSP-G2"
+        plans = {p["id"]: p for p in br.gas_plans_for(2)}
+        # 5 号已完成实地巡检：沿用原编号、现场完成凭据和现场备注
+        assert plans[5]["登记编号"] == "INSP-G2"
+        assert plans[5]["现场完成凭据"] == "LOGL-0005"
+        assert "现场交接" in plans[5]["现场备注"]
+        # 6 号未完成：退回后进入缺项处理
+        assert plans[6]["status"] == "已撤回"
+        assert plans[6]["缺项处理"] is True
+        assert br.effective_inspect_plan(2)["id"] == 5
+        assert result["receipt"]["有效工单id"] == 5
+
+    def test_completed_legacy_plan_keeps_evidence(self):
+        """完成过实地巡检的历史工单继续沿用现场凭据，不被改回待执行。"""
+        _reload_store()
+        plan = br.effective_inspect_plan(2)
+        before = dict(plan)
+        br.gas_trigger_inspect_plan(2)
+        assert plan["status"] == before["status"] == "已确认"
+        assert plan["现场完成凭据"] == "LOGL-0005"
+        assert plan["备注说明"] == before["备注说明"]
+
+    def test_only_effective_plan_can_be_scheduled(self):
+        """排定只接受唯一有效巡检工单，退回单不可排定。"""
+        _reload_store()
+        br.gas_trigger_inspect_plan(2)
+        rejected = br.schedule_inspect_plan(6, team="晚班")
+        assert rejected["ok"] is False
+        assert rejected["effective_plan_id"] == 5
+        accepted = br.schedule_inspect_plan(5, team="早班处置队")
+        assert accepted["ok"] is True
+        assert accepted["plan"]["检查班组"] == "早班处置队"
+        gas = store.find("gas_monitor", 2)
+        assert gas["交班待办"]["状态"] == "已排定"
+        assert gas["交班待办"]["检查班组"] == "早班处置队"
+
+    def test_schedule_writes_back_to_shift_handover(self):
+        """排定结果回写瓦斯监测交班待办，交班员可依回执继续派当班队伍。"""
+        _reload_store()
+        plan = br.gas_trigger_inspect_plan(6)["plan"]
+        result = br.schedule_inspect_plan(plan["id"], team="晚班巡检队")
+        assert result["ok"] is True
+        gas = store.find("gas_monitor", 6)
+        assert gas["交班待办"]["检查班组"] == "晚班巡检队"
+        assert gas["交班待办"]["回执"]["巡检计划id"] == plan["id"]
+        # 回执可继续派实际当班队伍：再次排定改派
+        again = br.schedule_inspect_plan(plan["id"], team="中班巡检队")
+        assert again["ok"] is True
+        assert store.find("gas_monitor", 6)["交班待办"]["检查班组"] == "中班巡检队"
+        # 丢回执后的重试不能冲掉已经排定的班组
+        br.gas_trigger_inspect_plan(6)
+        handover = store.find("gas_monitor", 6)["交班待办"]
+        assert handover["状态"] == "已排定"
+        assert handover["检查班组"] == "中班巡检队"
+
+    def test_duplicate_withdraw_moves_to_missing_item_handling(self):
+        """未完成的旧重复项退回后可进入缺项处理；已完成项不可撤回。"""
+        _reload_store()
+        # 6 号尚未有现场凭据，可退回
+        result = br.withdraw_duplicate_plan(6, reason="与 INSP-G2 重复")
+        assert result["ok"] is True
+        assert result["plan"]["status"] == "已撤回"
+        assert result["plan"]["缺项处理"] is True
+        # 5 号已有现场完成凭据，不能当重复单撤回
+        blocked = br.withdraw_duplicate_plan(5)
+        assert blocked["ok"] is False
+
+    def test_duplicate_list_only_one_pending_for_same_code(self):
+        """巡检列表里同一登记编号只剩一张待排工单。"""
+        _reload_store()
+        br.gas_trigger_inspect_plan(2)
+        pending_same_code = [
+            p for p in br.gas_plans_for(2)
+            if p.get("status") in br.INSPECT_ACTIVE_STATUSES
+        ]
+        assert len(pending_same_code) == 1
+        assert pending_same_code[0]["id"] == 5
 
     def test_gas_emergency_generates_inspect_plan(self):
         """紧急瓦斯自动生成巡检计划并标记异常。"""

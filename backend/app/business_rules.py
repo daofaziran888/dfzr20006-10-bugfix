@@ -82,70 +82,322 @@ def flow_ventilation_to_gas(vent_id: int) -> dict[str, Any]:
 # Cross-module flow 3: 瓦斯监测 → 巡检计划 → 巡检记录
 # ===========================================================================
 
+def _parse_gas(row: dict[str, Any]) -> float:
+    try:
+        return float(str(row.get("瓦斯浓度", "0")).replace("%", ""))
+    except ValueError:
+        return 0.0
+
+
+def _parse_co(row: dict[str, Any]) -> float:
+    try:
+        return float(str(row.get("一氧化碳", "0")))
+    except ValueError:
+        return 0.0
+
+
+def gas_alert_level(row: dict[str, Any]) -> str:
+    """单条监测记录的预警级别；0.35% 且 CO 正常时为 normal。"""
+    gas_val = _parse_gas(row)
+    co_val = _parse_co(row)
+    if gas_val >= GAS_EMERGENCY_THRESHOLD:
+        return "emergency"
+    if gas_val >= GAS_ALERT_THRESHOLD:
+        return "alert"
+    if co_val >= CO_ALERT_THRESHOLD:
+        return "co_alert"
+    return "normal"
+
+
+# 巡检工单状态：只有非终态、未被撤回的才算“有效待执行”
+INSPECT_ACTIVE_STATUSES = ("草稿", "待确认", "已确认")
+INSPECT_CLOSED_STATUSES = ("已撤回",)
+
+
+def _plan_code(plan: dict[str, Any]) -> str:
+    return str(plan.get("登记编号", ""))
+
+
+def _grants_actual_receipt(plan: dict[str, Any]) -> bool:
+    """判断旧工单是否已有“实际受理回执”。
+
+    现场完成凭据（inspect_log）或现场备注都代表现场已真正接手，
+    这类工单不能当成可清理的重复项。
+    """
+    if plan.get("现场完成凭据"):
+        return True
+    if str(plan.get("现场备注", "")).strip():
+        return True
+    if plan.get("受理回执"):
+        return True
+    return False
+
+
+def _linked_log(plan: dict[str, Any]) -> dict[str, Any] | None:
+    plan_id = plan.get("id")
+    for row in store.rows("inspect_log"):
+        if row.get("inspect_plan_id") == plan_id:
+            return row
+    return None
+
+
+def gas_plans_for(gas_id: int) -> list[dict[str, Any]]:
+    """同一监测记录（登记编号 INSP-G<gas_id>）下的全部巡检工单。"""
+    code = f"INSP-G{gas_id}"
+    return [row for row in store.rows("inspect_plan") if _plan_code(row) == code]
+
+
+def effective_inspect_plan(gas_id: int) -> dict[str, Any] | None:
+    """返回某条瓦斯监测记录唯一有效的巡检工单。
+
+    优先级：已有现场完成凭据的历史工单 > 其它未撤回工单 > 草稿。
+    找不到则返回 None。
+    """
+    plans = [p for p in gas_plans_for(gas_id) if p.get("status") not in INSPECT_CLOSED_STATUSES]
+    if not plans:
+        return None
+    completed = [p for p in plans if _grants_actual_receipt(p) or _linked_log(p) is not None]
+    if completed:
+        return sorted(completed, key=lambda p: int(p.get("id", 0)))[0]
+    return sorted(plans, key=lambda p: int(p.get("id", 0)))[0]
+
+
+def _merge_historical_duplicates(gas_id: int) -> list[dict[str, Any]]:
+    """把同一监测记录下多出来的旧工单收敛到唯一有效工单。
+
+    已实地完成的旧工单保留原编号、现场完成凭据和现场备注；
+    未完成又不能证明有受理回执的重复项，收回成“已撤回 / 缺项处理”。
+    """
+    plans = gas_plans_for(gas_id)
+    if len(plans) <= 1:
+        return []
+    canonical = effective_inspect_plan(gas_id)
+    retired: list[dict[str, Any]] = []
+    for plan in plans:
+        if plan is canonical:
+            continue
+        if _grants_actual_receipt(plan) or _linked_log(plan) is not None:
+            # 现场真实办过：保持原样，只把它挂到有效工单上，不伪造撤回
+            plan["duplicate_of"] = canonical.get("id")
+            continue
+        plan["status"] = "已撤回"
+        plan["pending"] = False
+        plan["abnormal"] = False
+        plan["退回原因"] = "重复派单，转缺项处理"
+        plan["缺项处理"] = True
+        plan["duplicate_of"] = canonical.get("id")
+        retired.append(plan)
+    return retired
+
+
+def _dispatch_receipt(plan: dict[str, Any], canonical: dict[str, Any]) -> dict[str, Any]:
+    """生成实际受理回执：说明本次派单落到哪张工单。"""
+    return {
+        "受理编号": _plan_code(plan),
+        "巡检计划id": plan.get("id"),
+        "有效工单id": canonical.get("id") if canonical else None,
+        "状态": plan.get("status"),
+        "现场完成凭据": plan.get("现场完成凭据"),
+        "现场备注": plan.get("现场备注"),
+        "说明": "派单已受理，同号工单已收敛为唯一有效巡检工单",
+    }
+
+
+def gas_dispatch_summary(gas_id: int) -> dict[str, Any]:
+    """瓦斯监测的交接视图：唯一有效巡检工单 + 交班待办 + 回执。"""
+    canonical = effective_inspect_plan(gas_id)
+    if canonical is None:
+        return {"gas_id": gas_id, "ok": False, "message": "该监测记录尚无巡检工单", "plan": None, "pending": []}
+    receipt = canonical.get("受理回执") or _dispatch_receipt(canonical, canonical)
+    pending = [
+        {
+            "巡检计划id": p.get("id"),
+            "登记编号": _plan_code(p),
+            "状态": p.get("status"),
+            "退回原因": p.get("退回原因", ""),
+            "缺项处理": p.get("缺项处理", False),
+        }
+        for p in gas_plans_for(gas_id)
+        if p is not canonical
+    ]
+    return {
+        "gas_id": gas_id,
+        "ok": True,
+        "message": f"唯一有效巡检工单 {_plan_code(canonical)}（id={canonical.get('id')}）",
+        "plan": canonical,
+        "receipt": receipt,
+        "pending": pending,
+    }
+
+
 def check_gas_thresholds() -> list[dict[str, Any]]:
     """检查所有已确认的瓦斯监测记录，返回超阈值记录列表。"""
     alerts: list[dict[str, Any]] = []
     for row in store.rows("gas_monitor"):
         if row.get("status") != "已确认":
             continue
-        try:
-            gas_val = float(str(row.get("瓦斯浓度", "0")).replace("%", ""))
-        except ValueError:
-            gas_val = 0
-        try:
-            co_val = float(str(row.get("一氧化碳", "0")))
-        except ValueError:
-            co_val = 0
-
-        level = "normal"
-        if gas_val >= GAS_EMERGENCY_THRESHOLD:
-            level = "emergency"
-        elif gas_val >= GAS_ALERT_THRESHOLD:
-            level = "alert"
-        elif co_val >= CO_ALERT_THRESHOLD:
-            level = "co_alert"
-
+        level = gas_alert_level(row)
         if level != "normal":
-            alerts.append({**row, "alert_level": level, "gas_value": gas_val, "co_value": co_val})
+            alerts.append({
+                **row,
+                "alert_level": level,
+                "gas_value": _parse_gas(row),
+                "co_value": _parse_co(row),
+            })
     return alerts
 
 
 def gas_trigger_inspect_plan(gas_id: int) -> dict[str, Any]:
-    """瓦斯超阈值自动生成巡检计划。"""
+    """瓦斯超阈值自动生成巡检计划。
+
+    同一条监测记录只保留一张待执行巡检：首次派单、以及丢回执后的重试，
+    都会返回同一张有效工单。遇到历史同号重复单时先收敛，再给出实际受理回执。
+    不同监测记录各自独立派单。
+    """
     gas = store.find("gas_monitor", gas_id)
     if gas is None:
         return {"ok": False, "message": f"监测记录 {gas_id} 不存在"}
     if gas.get("status") != "已确认":
         return {"ok": False, "message": "监测记录未确认"}
 
-    try:
-        gas_val = float(str(gas.get("瓦斯浓度", "0")).replace("%", ""))
-    except ValueError:
-        gas_val = 0
-
+    alert_level = gas_alert_level(gas)
+    gas_val = _parse_gas(gas)
+    # 来源核对沿用既有阈值口径：只看瓦斯浓度，0.35% 及未确认记录不派单
     if gas_val < GAS_ALERT_THRESHOLD:
         return {"ok": False, "message": f"瓦斯浓度 {gas_val}% 未达预警阈值"}
 
-    # 自动生成巡检计划
-    plans = store.rows("inspect_plan")
-    new_id = max((int(row.get("id", 0)) for row in plans), default=0) + 1
-    plan = {
-        "id": new_id,
-        "巡检区域": f"{gas.get('监测位置', '')} 瓦斯预警巡检",
-        "巡检项目": "瓦斯浓度、一氧化碳浓度、通风状态",
-        "计划日期": date.today().isoformat(),
-        "检查班组": "安监班组A",
-        "登记编号": f"INSP-G{gas_id}",
-        "负责人": gas.get("负责人", "安监员"),
-        "生效版本": "v1",
-        "备注说明": f"由瓦斯监测记录 {gas_id} 自动触发（浓度 {gas_val}%）",
-        "status": "已确认",
-        "pending": False,
-        "abnormal": gas_val >= GAS_EMERGENCY_THRESHOLD,
-        "trigger_gas_id": gas_id,
+    retired = _merge_historical_duplicates(gas_id)
+    canonical = effective_inspect_plan(gas_id)
+    receipt: dict[str, Any] | None = None
+
+    if canonical is None:
+        plans = store.rows("inspect_plan")
+        new_id = max((int(row.get("id", 0)) for row in plans), default=0) + 1
+        canonical = {
+            "id": new_id,
+            "巡检区域": f"{gas.get('监测位置', '')} 瓦斯预警巡检",
+            "巡检项目": "瓦斯浓度、一氧化碳浓度、通风状态",
+            "计划日期": date.today().isoformat(),
+            "检查班组": "安监班组A",
+            "登记编号": f"INSP-G{gas_id}",
+            "负责人": gas.get("负责人", "安监员"),
+            "生效版本": "v1",
+            "备注说明": f"由瓦斯监测记录 {gas_id} 自动触发（浓度 {gas_val}%）",
+            "status": "已确认",
+            "pending": False,
+            "abnormal": alert_level == "emergency",
+            "trigger_gas_id": gas_id,
+            "mine_id": gas.get("mine_id"),
+        }
+        plans.append(canonical)
+        message = f"已自动生成巡检计划 {new_id}"
+    else:
+        # 重复派单/丢回执重试：不新增同号工单，复用唯一有效工单
+        message = f"巡检计划 {_plan_code(canonical)} 已存在，沿用唯一有效工单 {canonical.get('id')}"
+
+    # 已有实地巡检凭据的历史工单沿用原编号和现场备注，不重建状态；
+    # 其余有效工单记录本次实际受理回执。
+    receipt = _dispatch_receipt(canonical, canonical)
+    if not (canonical.get("现场完成凭据") or _linked_log(canonical) is not None):
+        canonical["受理回执"] = receipt
+
+    # 回写瓦斯监测的交班待办；已排定的班组和日期要保留，不能被重试冲掉
+    scheduled = canonical.get("排定回执")
+    gas["交班待办"] = {
+        "巡检计划id": canonical.get("id"),
+        "登记编号": _plan_code(canonical),
+        "状态": "已排定" if scheduled else canonical.get("status"),
+        "检查班组": canonical.get("检查班组"),
+        "计划日期": canonical.get("计划日期"),
+        "现场完成凭据": canonical.get("现场完成凭据"),
+        "现场备注": canonical.get("现场备注"),
+        "回执": receipt,
     }
-    plans.append(plan)
-    return {"ok": True, "message": f"已自动生成巡检计划 {new_id}", "plan": plan}
+    gas["派单回执"] = receipt
+
+    return {
+        "ok": True,
+        "message": message,
+        "plan": canonical,
+        "receipt": receipt,
+        "retired": retired,
+    }
+
+
+def schedule_inspect_plan(plan_id: int, team: str | None = None, note: str | None = None) -> dict[str, Any]:
+    """排定巡检：只接受唯一有效巡检工单，并把排定结果回写到瓦斯监测交班待办。"""
+    plan = store.find("inspect_plan", plan_id)
+    if plan is None:
+        return {"ok": False, "message": f"巡检任务 {plan_id} 不存在"}
+    gas_id = plan.get("trigger_gas_id")
+    effective = effective_inspect_plan(int(gas_id)) if gas_id is not None else None
+    effective_id = effective.get("id") if effective else None
+    if plan.get("status") == "已撤回":
+        return {
+            "ok": False,
+            "message": f"巡检任务 {plan_id} 是重复派单已退回，不可排定，需走缺项处理",
+            "effective_plan_id": effective_id,
+        }
+    if plan.get("status") == "已确认" and gas_id is None:
+        # 普通计划允许重复排定，这里只做状态保持
+        pass
+
+    if gas_id is not None:
+        if effective is None or effective.get("id") != plan.get("id"):
+            return {
+                "ok": False,
+                "message": f"巡检任务 {plan_id} 不是 {_plan_code(plan)} 的唯一有效工单，请使用 {effective_id}",
+                "effective_plan_id": effective_id,
+            }
+
+    if team:
+        plan["检查班组"] = team
+    if note:
+        plan["备注说明"] = note
+    plan["status"] = "已确认"
+    plan["pending"] = False
+    plan.setdefault("排定回执", {})
+    receipt = {
+        "巡检计划id": plan.get("id"),
+        "登记编号": _plan_code(plan),
+        "检查班组": plan.get("检查班组"),
+        "计划日期": plan.get("计划日期"),
+        "备注": plan.get("备注说明"),
+    }
+    plan["排定回执"] = receipt
+
+    if gas_id is not None:
+        gas = store.find("gas_monitor", int(gas_id))
+        if gas is not None:
+            gas["交班待办"] = {
+                "巡检计划id": plan.get("id"),
+                "登记编号": _plan_code(plan),
+                "状态": "已排定",
+                "检查班组": plan.get("检查班组"),
+                "计划日期": plan.get("计划日期"),
+                "回执": receipt,
+            }
+    return {"ok": True, "message": f"巡检任务 {_plan_code(plan)} 已排定给 {plan.get('检查班组')}", "plan": plan, "receipt": receipt}
+
+
+def withdraw_duplicate_plan(plan_id: int, reason: str | None = None) -> dict[str, Any]:
+    """撤回旧重复工单，并转入缺项处理（未完成项）。"""
+    plan = store.find("inspect_plan", plan_id)
+    if plan is None:
+        return {"ok": False, "message": f"巡检任务 {plan_id} 不存在"}
+    gas_id = plan.get("trigger_gas_id")
+    if gas_id is not None:
+        canonical = effective_inspect_plan(int(gas_id))
+        if canonical is not None and canonical.get("id") == plan.get("id"):
+            return {"ok": False, "message": f"巡检任务 {plan_id} 是唯一有效工单，不可撤回"}
+    if _grants_actual_receipt(plan) or _linked_log(plan) is not None:
+        return {"ok": False, "message": f"巡检任务 {plan_id} 已有现场完成凭据，不可按重复单撤回"}
+
+    plan["status"] = "已撤回"
+    plan["pending"] = False
+    plan["退回原因"] = reason or "重复派单，转缺项处理"
+    plan["缺项处理"] = True
+    return {"ok": True, "message": f"巡检任务 {plan_id} 已退回，可进入缺项处理", "plan": plan}
 
 
 # ===========================================================================

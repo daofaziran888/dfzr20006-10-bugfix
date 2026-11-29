@@ -47,8 +47,33 @@ def gas_thresholds() -> dict:
 
 @router.post("/gas-trigger-inspect/{gas_id}")
 def gas_trigger_inspect(gas_id: int) -> dict:
-    """瓦斯超阈值时自动生成巡检计划。"""
+    """瓦斯超阈值时自动生成巡检计划（同一条监测记录只保留唯一有效工单）。"""
     return br.gas_trigger_inspect_plan(gas_id)
+
+
+@router.get("/gas-dispatch/{gas_id}")
+def gas_dispatch(gas_id: int) -> dict:
+    """瓦斯监测交接视图：唯一有效巡检工单、交班待办与实际受理回执。"""
+    return br.gas_dispatch_summary(gas_id)
+
+
+@router.post("/inspect-plan/{plan_id}/schedule")
+def schedule_inspect_plan(
+    plan_id: int,
+    team: str | None = Query(default=None, description="实际当班队伍"),
+    note: str | None = Query(default=None),
+) -> dict:
+    """排定巡检：只接受唯一有效巡检工单，并回写瓦斯监测交班待办。"""
+    return br.schedule_inspect_plan(plan_id, team=team, note=note)
+
+
+@router.post("/inspect-plan/{plan_id}/withdraw-duplicate")
+def withdraw_duplicate_plan(
+    plan_id: int,
+    reason: str | None = Query(default=None),
+) -> dict:
+    """撤回旧重复工单，转入缺项处理。"""
+    return br.withdraw_duplicate_plan(plan_id, reason=reason)
 
 
 # ---- Flow 4: 巡检记录 → 隐患整改 ----
